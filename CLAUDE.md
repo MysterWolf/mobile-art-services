@@ -51,14 +51,13 @@ src/
 |------|---------|
 | src/MobileArtServices.jsx | Main component. Fetches from /data/ files. CSS variables at top of style tag. |
 | public/data/gallery.json | Portfolio items shown on site. 6 items. Needs ID field added. |
-| public/data/inventory.csv | [TO BE CREATED] Human-editable inventory. Source of truth for artwork. |
-| public/data/inventory.json | [TO BE CREATED] Machine-readable inventory. Generated from CSV. |
-| scripts/csv-to-json.js | [TO BE CREATED] Converts inventory.csv to inventory.json |
+| public/data/inventory.csv | Human-editable inventory. Source of truth for artwork, synced from the Google Sheet. |
+| scripts/sync-inventory.js | Reads the Inventory Intake master tab (by gid, not tab name) and syncs it into inventory.csv — fills blank fields on existing pieces, appends new ones, generates QR codes. |
 | vite.config.js | base must stay as '/mobile-art-services/' for GitHub Pages |
 
 ## Architecture Decisions
 - **JSON data files are the only content layer** — no CMS, no database, no backend
-- **CSV is the human interface, JSON is the machine interface** — client edits CSV, Claude Code converts and deploys
+- **The Google Sheet is the human interface, inventory.csv is the deployed interface** — Muriel edits/reviews in the Sheet, `npm run sync` pulls it into inventory.csv, `npm run deploy` pushes live
 - **Inventory system pending** — 29 images orphaned in /images/ not yet in gallery.json
 - **gallery.json needs ID field** — filename is current implicit key, fragile
 - **Testimonials wired but no UI** — low priority until client provides reviews
@@ -66,18 +65,30 @@ src/
 - **CSS variables** — entire palette in one :root block, never hardcoded elsewhere
 - **About section is gated by `public/data/about.json`'s `published` flag** — when `false`, `AboutSection` renders nothing (not just hidden via CSS) and the page flows straight from Services to Contact; set it to `true` once the client confirms the real owner/story/credential details to show it live
 
-## Inventory System (In Design)
-CSV schema (fixed columns, do not add columns without updating csv-to-json.js):
+## Inventory System
+CSV schema (fixed columns, do not add columns without updating scripts/sync-inventory.js):
 ```
-id, filename, title, medium, dimensions, price, status, category, caption
+id, filename, title, artist, medium, dimensions, price, status, category, caption, condition, source, notes, qr_url
 ```
-Status values: `available`, `sold`, `reserved`, `auction`, `hidden`
+Status values: `staged`, `available`, `auction`, `sold`, `reserved`, `hidden` (site shows `available` + `auction` only)
 Category values: `painting`, `print`, `photograph`, `drawing`, `mixed`
 
+Source of truth: the "Mobile Art Services — Inventory Intake" Google Sheet
+(ID `1Z_IwDv162OO4hQCvn37b7pmFbwvCqt8GSPVVlm0jStY`), master tab fetched by
+**gid `1104461462`**, not by tab name — the tab can be renamed without
+breaking the sync. A Google Apps Script writes a row to this tab (Tracking
+ID, status "staged") on every form submission.
+
 Workflow:
-1. Client edits inventory.csv in Excel or Google Sheets
-2. Claude Code reads CSV, runs csv-to-json.js, updates gallery.json
-3. npm run deploy pushes live
+1. Muriel reviews/edits pieces directly in the Sheet (status, pricing, title, etc.)
+2. `npm run sync` runs scripts/sync-inventory.js: matches Sheet rows to inventory.csv
+   by Tracking ID == csv id, **fills in blank fields only** on existing pieces
+   (status, title, artist, medium, dimensions, price, category — never overwrites
+   a value that's already set), appends brand-new Tracking IDs in full, generates
+   a QR code for each new id
+3. Price is cleaned to digits-only; a non-numeric value is flagged and left blank
+   rather than guessed. A status outside the valid list is flagged and left as-is.
+4. `npm run deploy` pushes live
 
 ## Invariants — Never Change These
 - **vite.config.js base must be '/mobile-art-services/'** — changing this breaks the live site
@@ -89,12 +100,11 @@ Workflow:
 ## Pending Work (Priority Order)
 1. Add ID field to gallery.json entries
 2. Create inventory.csv with all 35 images (6 active + 29 hidden)
-3. Create scripts/csv-to-json.js converter
-4. Create inventory page with carousel or masonry grid
-5. Update gallery captions from Facebook ID filenames to real descriptions
-6. Add CNAME for mobileartservices.com when domain is ready
-7. Testimonials UI when client provides reviews
-8. Collector portal (private, password-gated) — September 2026 engagement
+3. Create inventory page with carousel or masonry grid
+4. Update gallery captions from Facebook ID filenames to real descriptions
+5. Add CNAME for mobileartservices.com when domain is ready
+6. Testimonials UI when client provides reviews
+7. Collector portal (private, password-gated) — September 2026 engagement
 
 ## Client Info
 - **Business:** Mobile Art Services

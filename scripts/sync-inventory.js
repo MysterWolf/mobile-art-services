@@ -1,16 +1,22 @@
 #!/usr/bin/env node
 /**
  * sync-inventory.js
- * Reads the "Formatted" tab from the MAS Google Sheet, maps rows to the
- * inventory CSV schema, translates French captions via Claude API, and
- * appends new entries to public/data/inventory.csv.
+ * Reads the Mobile Art Services — Inventory Intake master tab (by gid, so the
+ * tab's display name doesn't matter) and syncs it into public/data/inventory.csv:
+ *   - rows whose Tracking ID already exists in inventory.csv: for each mapped
+ *     field (status, title, artist, medium, dimensions, price, category), a
+ *     non-blank valid Sheet value OVERWRITES the CSV value; a blank Sheet value
+ *     leaves the CSV value alone. Fields the Sheet has no column for (filename,
+ *     caption, qr_url) are never touched.
+ *   - rows whose Tracking ID is new get appended in full, with a QR code
+ *     generated for them.
  *
  * Usage:
  *   ANTHROPIC_API_KEY=sk-... node scripts/sync-inventory.js
+ *   node scripts/sync-inventory.js --dry-run   # preview only, writes nothing
  *
  * Requirements:
  *   - Google Sheet must be "Anyone with the link can view"
- *   - "Formatted" tab must exist (created by mas-form-trigger.gs)
  */
 
 import Anthropic from "@anthropic-ai/sdk";
@@ -25,15 +31,48 @@ const CSV_PATH  = path.join(ROOT, "public", "data", "inventory.csv");
 const QR_DIR    = path.join(ROOT, "public", "qr");
 const SITE_BASE = "https://mysterwolf.github.io/mobile-art-services/";
 
+const DRY_RUN = process.argv.includes("--dry-run");
+
 // ── CONFIG ────────────────────────────────────────────────────────────────────
-const SHEET_ID  = "1Z_IwDv162OO4hQCvn37b7pmFbwvCqt8GSPVVlm0jStY";
-const SHEET_TAB = "Formatted";  // name of the tab written by mas-form-trigger.gs
+const SHEET_ID = "1Z_IwDv162OO4hQCvn37b7pmFbwvCqt8GSPVVlm0jStY";
+const SHEET_GID = "1104461462"; // "Mobile Art Services — Inventory Intake (Responses)" master tab
 
 // Inventory CSV column order
 const SCHEMA = [
   "id", "filename", "title", "artist", "medium", "dimensions",
   "price", "status", "category", "caption", "condition", "source", "notes", "qr_url"
 ];
+
+// Fields the Sheet maps to on an EXISTING row — a non-blank valid Sheet value
+// overwrites; a blank one leaves the CSV value alone. Fields the Sheet has no
+// column for (filename, caption, qr_url) are deliberately absent from this
+// list and are never touched on an existing row.
+const UPDATABLE_ON_EXISTING = ["status", "title", "artist", "medium", "dimensions", "price", "category"];
+
+const VALID_STATUSES = ["staged", "available", "auction", "sold", "reserved", "hidden"];
+
+// Headers that MUST be present in the fetched sheet or the sync aborts
+// without writing anything. (Other mapped headers below are read best-effort —
+// if one of those is absent every row just reads blank for that field.)
+const REQUIRED_HEADERS = ["Tracking ID", "Title/Name of piece", "Current status"];
+
+// Sheet header name -> inventory.csv column name. Fetching by gid means the
+// tab's display name is irrelevant, but the header ROW itself still has to
+// have these names for a field to be read.
+const HEADER_MAP = {
+  "Tracking ID":        "id",
+  "Title/Name of piece": "title",
+  "Artist name":        "artist",
+  "Medium":             "medium",
+  "Dimensions":         "dimensions",
+  "Condition":          "condition",
+  "Description":        "caption",
+  "Estimated value":    "price",
+  "Source":             "__source",
+  "Source details":     "__source_details",
+  "Current status":     "status",
+  "Category":           "category",
+};
 
 // ── CSV HELPERS ───────────────────────────────────────────────────────────────
 function splitCSVRow(row) {
@@ -51,8 +90,25 @@ function splitCSVRow(row) {
   return out;
 }
 
+// Quote-aware line splitter — a plain text.split("\n") breaks on a literal
+// newline embedded inside a quoted field, so we track quote state across
+// characters instead of splitting blindly first.
+function splitCSVLines(text) {
+  const lines = [];
+  let cur = "", inQ = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') inQ = !inQ;
+    if (c === "\n" && !inQ) { lines.push(cur); cur = ""; continue; }
+    if (c === "\r") continue;
+    cur += c;
+  }
+  if (cur.trim()) lines.push(cur);
+  return lines.filter(l => l.trim());
+}
+
 function parseCSV(text) {
-  const lines = text.trim().split("\n").filter(l => l.trim());
+  const lines = splitCSVLines(text.trim());
   if (lines.length < 2) return { headers: [], rows: [] };
   const headers = splitCSVRow(lines[0]).map(h => h.trim());
   const rows = lines.slice(1).map(line => {
@@ -69,6 +125,23 @@ function toCSVRow(obj) {
   }).join(",");
 }
 
+// ── FIELD CLEANING ────────────────────────────────────────────────────────────
+function cleanPrice(raw) {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return { value: "", flagged: false };
+  const stripped = trimmed.replace(/[^0-9.]/g, "");
+  const valid = /^\d+(\.\d+)?$/.test(stripped) && stripped !== "";
+  if (!valid) return { value: null, flagged: true, raw: trimmed };
+  return { value: stripped, flagged: false };
+}
+
+function cleanStatus(raw) {
+  const trimmed = (raw || "").trim().toLowerCase();
+  if (!trimmed) return { value: "", flagged: false };
+  if (!VALID_STATUSES.includes(trimmed)) return { value: null, flagged: true, raw: trimmed };
+  return { value: trimmed, flagged: false };
+}
+
 // ── TRANSLATION ───────────────────────────────────────────────────────────────
 async function translateIfFrench(client, text) {
   if (!text || !text.trim()) return text;
@@ -83,88 +156,131 @@ async function translateIfFrench(client, text) {
   return res.content[0].text.trim();
 }
 
-// ── COLUMN MAPPING ────────────────────────────────────────────────────────────
-// Actual sheet column names → inventory schema.
-// These match the Google Form question titles as exported by Google Sheets.
-function mapRow(r, index, existingCount) {
-  const id = String(existingCount + index + 1).padStart(3, "0");
+// ── SHEET ROW MAPPING ─────────────────────────────────────────────────────────
+function mapSheetRow(r) {
+  const id = (r["Tracking ID"] || "").trim();
+  const title = (r["Title/Name of piece"] || "").trim();
+  const price = cleanPrice(r["Estimated value"]);
+  const status = cleanStatus(r["Current status"]);
+  const source = [r["Source"], r["Source details"]].filter(Boolean).join(" — ");
   return {
     id,
-    filename:   "",
-    title:      r["Title/Piece name"]  || r["title"]          || "",
-    artist:     r["Artist Name"]       || r["artist"]         || "",
-    medium:     r["Medium"]            || r["medium"]         || "",
-    dimensions: r["Dimensions"]        || r["dimensions"]     || "",
-    price:      r["Estimated Value"]   || r["estimated_value"]|| "0",
-    status:     "staged",
-    category:   "painting",
-    caption:    r["Description"]       || r["description"]    || "",
-    condition:  r["Condition"]         || r["condition"]      || "",
-    source:     [r["Source"] || r["source"], r["Source Details"] || r["source_details"]].filter(Boolean).join(" — "),
-    notes:      "",
+    title,
+    artist: (r["Artist name"] || "").trim(),
+    medium: (r["Medium"] || "").trim(),
+    dimensions: (r["Dimensions"] || "").trim(),
+    condition: (r["Condition"] || "").trim(),
+    caption: (r["Description"] || "").trim(),
+    price,
+    status,
+    category: (r["Category"] || "").trim(),
+    source,
   };
-}
-
-function getTitle(r) {
-  return (r["Title/Piece name"] || r["title"] || "").toLowerCase().trim();
 }
 
 // ── MAIN ──────────────────────────────────────────────────────────────────────
 async function main() {
+  if (DRY_RUN) console.log("=== DRY RUN — no files will be written ===\n");
+
   const apiKey = process.env.ANTHROPIC_API_KEY;
   const client = apiKey ? new Anthropic({ apiKey }) : null;
-  if (!client) console.warn("Warning: ANTHROPIC_API_KEY not set — French text will not be translated. Entries with descriptions will be flagged for manual review.");
+  if (!client) console.warn("Warning: ANTHROPIC_API_KEY not set — French captions on new pieces will not be translated.");
 
-  // 1. Fetch the Formatted tab as CSV
-  const tabParam = encodeURIComponent(SHEET_TAB);
-  const url = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:csv&sheet=${tabParam}`;
+  // 1. Fetch the master tab as CSV, by gid (tab display name is irrelevant)
+  const url = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:csv&gid=${SHEET_GID}`;
   console.log(`Fetching: ${url}`);
   const res = await fetch(url);
   if (!res.ok) {
-    console.error(`Fetch failed (${res.status}). Check:\n  1. SHEET_ID is the full 44-char ID from the spreadsheet URL\n  2. Sheet sharing is set to "Anyone with the link can view"\n  3. The "Formatted" tab exists (created by mas-form-trigger.gs)`);
+    console.error(`Fetch failed (${res.status}). Check:\n  1. SHEET_ID / SHEET_GID are correct\n  2. Sheet sharing is set to "Anyone with the link can view"`);
     process.exit(1);
   }
-  const { rows: sheetRows } = parseCSV(await res.text());
-  console.log(`${sheetRows.length} row(s) in Formatted tab.`);
+  const { headers: sheetHeaders, rows: sheetRows } = parseCSV(await res.text());
+  console.log(`${sheetRows.length} row(s) in the master tab.`);
+
+  // 2. Validate the fetched tab has at least the headers everything else
+  //    depends on, rather than silently mapping garbage if the gid ever
+  //    points somewhere else. Writes nothing if any are missing.
+  const missingRequired = REQUIRED_HEADERS.filter(h => !sheetHeaders.includes(h));
+  if (missingRequired.length > 0) {
+    console.error(`Fetched sheet is missing required header(s): ${missingRequired.join(", ")}`);
+    console.error(`Headers actually found: ${sheetHeaders.join(", ")}`);
+    console.error("Aborting — nothing written.");
+    process.exit(1);
+  }
 
   if (sheetRows.length === 0) {
     console.log("Nothing to sync.");
     return;
   }
 
-  // 2. Load existing inventory + repair CSV header if schema has changed
-  let existing = [];
-  if (fs.existsSync(CSV_PATH)) {
-    const raw = fs.readFileSync(CSV_PATH, "utf8");
-    const existingHeader = raw.split("\n")[0].trim();
-    if (existingHeader !== SCHEMA.join(",")) {
-      const { rows: allRows } = parseCSV(raw);
-      fs.writeFileSync(CSV_PATH, [SCHEMA.join(","), ...allRows.map(r => toCSVRow(r))].join("\n") + "\n");
+  // 3. Load existing inventory
+  if (!fs.existsSync(CSV_PATH)) {
+    console.error(`${CSV_PATH} does not exist.`);
+    process.exit(1);
+  }
+  const raw = fs.readFileSync(CSV_PATH, "utf8");
+  const existingHeader = raw.split("\n")[0].trim();
+  let headerNeedsRepair = false;
+  let existingRows;
+  if (existingHeader !== SCHEMA.join(",")) {
+    headerNeedsRepair = true;
+    existingRows = parseCSV(raw).rows;
+    if (!DRY_RUN) {
+      fs.writeFileSync(CSV_PATH, [SCHEMA.join(","), ...existingRows.map(r => toCSVRow(r))].join("\n") + "\n");
       console.log("Repaired CSV header to match current schema.");
     }
-    existing = parseCSV(fs.readFileSync(CSV_PATH, "utf8")).rows;
+  } else {
+    existingRows = parseCSV(raw).rows;
   }
-  const existingTitles = new Set(
-    existing.map(r => (r.title || "").toLowerCase().trim()).filter(Boolean)
-  );
+  const byId = new Map(existingRows.map(r => [r.id, r]));
 
-  // 3. Filter to new entries only (dedupe by title)
-  const newSheetRows = sheetRows.filter(r => {
-    const t = getTitle(r);
-    return t && !existingTitles.has(t);
-  });
+  const skippedNoId = [];
+  const skippedNoTitle = [];
+  const flaggedPrice = [];
+  const flaggedStatus = [];
+  const changes = []; // { id, title, fields: [{field, old, new}] }
+  const newRows = [];
 
-  if (newSheetRows.length === 0) {
-    console.log("No new entries — inventory is up to date.");
-    return;
+  for (const sheetRow of sheetRows) {
+    const m = mapSheetRow(sheetRow);
+    if (!m.id) { skippedNoId.push(m.title || "(no title either)"); continue; }
+    if (!m.title) { skippedNoTitle.push(m.id); continue; }
+
+    if (m.price.flagged) flaggedPrice.push({ id: m.id, title: m.title, raw: m.price.raw });
+    if (m.status.flagged) flaggedStatus.push({ id: m.id, title: m.title, raw: m.status.raw });
+
+    const existing = byId.get(m.id);
+
+    if (existing) {
+      // Non-blank + valid Sheet value overwrites; blank/invalid leaves the
+      // CSV value alone. Fields with no Sheet column (filename, caption,
+      // qr_url) are not in this map and are never touched here.
+      const sheetValues = {
+        status: m.status.value,
+        title: m.title,
+        artist: m.artist,
+        medium: m.medium,
+        dimensions: m.dimensions,
+        price: m.price.value,
+        category: m.category,
+      };
+      const fieldChanges = [];
+      for (const field of UPDATABLE_ON_EXISTING) {
+        const newVal = sheetValues[field]; // "" (blank) or null (invalid) are both falsy -> skip
+        if (newVal && newVal !== existing[field]) {
+          fieldChanges.push({ field, old: existing[field] || "(blank)", new: newVal });
+          existing[field] = newVal;
+        }
+      }
+      if (fieldChanges.length) changes.push({ id: m.id, title: m.title, fields: fieldChanges });
+    } else {
+      newRows.push(m);
+    }
   }
 
-  // 4. Map to inventory schema
-  const newRows = newSheetRows.map((r, i) => mapRow(r, i, existing.length));
-
-  // 5. Translate French captions (skipped if no API key)
-  if (client) {
-    console.log(`Translating ${newRows.length} caption(s)...`);
+  // 4. Translate French captions on new rows only (skipped if no API key or dry run)
+  if (client && newRows.length && !DRY_RUN) {
+    console.log(`Translating caption(s) for ${newRows.length} new row(s)...`);
     for (const row of newRows) {
       if (row.caption) {
         const translated = await translateIfFrench(client, row.caption);
@@ -174,35 +290,71 @@ async function main() {
         }
       }
     }
-  } else {
+  } else if (newRows.length) {
     newRows.forEach(row => {
-      if (row.caption) console.warn(`  [${row.id}] "${row.title || "untitled"}" — description written as-is, may contain French. Review manually.`);
+      if (row.caption) console.warn(`  [${row.id}] "${row.title}" — description written as-is, may contain French. Review manually.${DRY_RUN ? " (dry run — translation skipped)" : ""}`);
     });
   }
 
-  // 6. Generate QR codes
-  fs.mkdirSync(QR_DIR, { recursive: true });
-  console.log("Generating QR codes...");
-  for (const row of newRows) {
-    const qrUrl = `${SITE_BASE}?piece=${row.id}`;
-    const qrPath = path.join(QR_DIR, `piece-${row.id}.png`);
-    await QRCode.toFile(qrPath, qrUrl, { width: 400, margin: 2 });
-    row.qr_url = qrUrl;
-    console.log(`  [${row.id}] QR → public/qr/piece-${row.id}.png`);
+  // 5. Generate QR codes for genuinely new ids only (skipped in dry run)
+  if (newRows.length && !DRY_RUN) {
+    fs.mkdirSync(QR_DIR, { recursive: true });
+    console.log("Generating QR codes...");
+    for (const row of newRows) {
+      const qrUrl = `${SITE_BASE}?piece=${row.id}`;
+      const qrPath = path.join(QR_DIR, `piece-${row.id}.png`);
+      await QRCode.toFile(qrPath, qrUrl, { width: 400, margin: 2 });
+      row.qr_url = qrUrl;
+      console.log(`  [${row.id}] QR → public/qr/piece-${row.id}.png`);
+    }
   }
 
-  // 7. Append new rows
-  const needsHeader = !fs.existsSync(CSV_PATH);
-  const lines = [];
-  if (needsHeader) lines.push(SCHEMA.join(","));
-  newRows.forEach(row => lines.push(toCSVRow(row)));
+  // 6. Write back: existing rows (with overwrites applied) + new rows appended
+  if (!DRY_RUN) {
+    const allRows = [...existingRows];
+    for (const row of newRows) {
+      allRows.push({
+        id: row.id,
+        filename: "",
+        title: row.title,
+        artist: row.artist,
+        medium: row.medium,
+        dimensions: row.dimensions,
+        price: row.price.value || "",
+        status: row.status.value || "staged",
+        category: row.category,
+        caption: row.caption,
+        condition: row.condition,
+        source: row.source,
+        notes: "",
+        qr_url: row.qr_url || "",
+      });
+    }
+    fs.writeFileSync(CSV_PATH, [SCHEMA.join(","), ...allRows.map(r => toCSVRow(r))].join("\n") + "\n");
+  }
 
-  const existing2 = needsHeader ? "" : fs.readFileSync(CSV_PATH, "utf8");
-  const separator = existing2.endsWith("\n") ? "" : "\n";
-  fs.appendFileSync(CSV_PATH, (needsHeader ? "" : separator) + lines.join("\n") + "\n");
-
-  console.log(`\nAdded ${newRows.length} row(s) to public/data/inventory.csv:`);
-  newRows.forEach(r => console.log(`  [${r.id}] "${r.title || "(untitled)"}" — ${r.artist || "unknown"}`));
+  // 7. Report
+  if (DRY_RUN && headerNeedsRepair) console.log("CSV header would be repaired to match current schema.");
+  const verb = DRY_RUN ? "would be" : "were";
+  console.log(`\n${newRows.length} new row(s) ${verb} appended, ${changes.length} existing row(s) ${DRY_RUN ? "would" : "had fields"} change${DRY_RUN ? "" : "d"}.`);
+  if (changes.length) {
+    changes.forEach(c => {
+      console.log(`  [${c.id}] "${c.title}"`);
+      c.fields.forEach(f => console.log(`      ${f.field}: "${f.old}" -> "${f.new}"`));
+    });
+  }
+  if (newRows.length) newRows.forEach(r => console.log(`  [new] [${r.id}] "${r.title}" — ${r.artist || "unknown artist"}`));
+  if (skippedNoId.length) console.log(`\nSkipped (no Tracking ID): ${skippedNoId.join(", ")}`);
+  if (skippedNoTitle.length) console.log(`\nSkipped (no title): ${skippedNoTitle.join(", ")}`);
+  if (flaggedPrice.length) {
+    console.log(`\nFlagged — price not numeric, left as-is:`);
+    flaggedPrice.forEach(f => console.log(`  [${f.id}] "${f.title}" — raw value: "${f.raw}"`));
+  }
+  if (flaggedStatus.length) {
+    console.log(`\nFlagged — status not in [${VALID_STATUSES.join(", ")}], left as-is:`);
+    flaggedStatus.forEach(f => console.log(`  [${f.id}] "${f.title}" — raw value: "${f.raw}"`));
+  }
+  if (DRY_RUN) console.log("\n=== DRY RUN complete — no files were written ===");
 }
 
 main().catch(err => { console.error(err.message); process.exit(1); });
