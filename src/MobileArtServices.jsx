@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from "react";
 
 const BASE = import.meta.env.BASE_URL;
 
-const ARTWORK = [
+const FALLBACK_ARTWORK = [
   { id: "001", src: `${BASE}images/site/artwork-001.jpg`, title: "Fisherman at dusk" },
   { id: "002", src: `${BASE}images/site/artwork-002.jpg`, title: "Lighthouse on the bay" },
   { id: "003", src: `${BASE}images/site/artwork-003.jpg`, title: "Rowboat on blue water" },
@@ -13,7 +13,68 @@ const ARTWORK = [
   { id: "008", src: `${BASE}images/site/artwork-008.jpg`, title: "Green island on the horizon" },
   { id: "009", src: `${BASE}images/site/artwork-009.jpg`, title: "Moonlit beach" },
   { id: "010", src: `${BASE}images/site/artwork-010.jpg`, title: "Gull over the shoreline" },
-].map((a) => ({ ...a, artist: "Patrice Pelissier", caption: "Original artwork by Patrice Pelissier — inquire for details and pricing." }));
+].map((a) => ({ ...a, artist: "Patrice Pelissier", caption: "Original artwork by Patrice Pelissier — inquire for details and pricing.", price: 0 }));
+
+// Quote-aware CSV split, same logic as scripts/sync-inventory.js's splitCSVRow.
+function splitCSVRow(row) {
+  const out = [];
+  let cur = "", inQ = false;
+  for (let i = 0; i < row.length; i++) {
+    const c = row[i];
+    if (c === '"' && !inQ)                   { inQ = true; continue; }
+    if (c === '"' && inQ && row[i+1] === '"') { cur += '"'; i++; continue; }
+    if (c === '"' && inQ)                    { inQ = false; continue; }
+    if (c === ',' && !inQ)                   { out.push(cur); cur = ""; continue; }
+    cur += c;
+  }
+  out.push(cur);
+  return out;
+}
+
+function parseInventoryCSV(text) {
+  const lines = text.trim().split("\n").filter((l) => l.trim());
+  if (lines.length < 2) return [];
+  const headers = splitCSVRow(lines[0]).map((h) => h.trim());
+  return lines.slice(1).map((line) => {
+    const vals = splitCSVRow(line);
+    return Object.fromEntries(headers.map((h, i) => [h, (vals[i] ?? "").trim()]));
+  });
+}
+
+function useInventoryArtwork() {
+  const [artwork, setArtwork] = useState(FALLBACK_ARTWORK);
+
+  useEffect(() => {
+    fetch(`${BASE}data/inventory.csv`)
+      .then((r) => {
+        if (!r.ok) throw new Error(`inventory.csv fetch failed: ${r.status}`);
+        return r.text();
+      })
+      .then((text) => {
+        const rows = parseInventoryCSV(text);
+        const visible = rows
+          .filter((r) => r.status === "available" || r.status === "auction")
+          .map((r) => {
+            const src = `${BASE}images/site/artwork-${r.id}.jpg`;
+            return { id: r.id, src, title: r.title, artist: r.artist, caption: r.caption, price: parseFloat(r.price) || 0, status: r.status };
+          });
+        if (visible.length === 0) return; // legitimately empty — not a fetch/parse failure, don't fall back
+        setArtwork(visible.sort((a, b) => a.id.localeCompare(b.id)));
+      })
+      .catch((err) => console.warn("inventory.csv fetch/parse failed, using fallback artwork:", err));
+  }, []);
+
+  const onImageError = (id) => {
+    setArtwork((prev) => {
+      const item = prev.find((a) => a.id === id);
+      if (!item) return prev;
+      console.warn(`Image missing for piece ${id} (${item.src}) — skipping from carousel.`);
+      return prev.filter((a) => a.id !== id);
+    });
+  };
+
+  return [artwork, onImageError];
+}
 
 const SERVICES = [
   "Frame Selection",
@@ -24,13 +85,13 @@ const SERVICES = [
   "and Much More!",
 ];
 
-function ArtworkTile({ item, tileRef, autoOpen = false }) {
+function ArtworkTile({ item, tileRef, autoOpen = false, onImageError }) {
   const [lightbox, setLightbox] = useState(autoOpen);
   useEffect(() => { if (autoOpen) setLightbox(true); }, [autoOpen]);
   return (
     <>
       <div className="tile" ref={tileRef} onClick={() => setLightbox(true)} style={{ cursor: "pointer" }}>
-        <img src={item.src} alt={`${item.title}, painting by ${item.artist}`} draggable="false" />
+        <img src={item.src} alt={`${item.title}, painting by ${item.artist}`} draggable="false" onError={() => onImageError(item.id)} />
       </div>
       {lightbox && (
         <div onClick={() => setLightbox(false)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.88)", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 40 }}>
@@ -38,6 +99,11 @@ function ArtworkTile({ item, tileRef, autoOpen = false }) {
             <img src={item.src} alt={item.title} style={{ width: "100%", height: "auto", display: "block", marginBottom: 20 }} />
             <div style={{ fontFamily: "var(--mas-serif)", fontSize: 22, color: "var(--mas-ink)", marginBottom: 6 }}>{item.title}</div>
             <div style={{ fontSize: 13, color: "var(--mas-ink-body)", marginBottom: 20 }}>{item.caption}</div>
+            {item.price > 0 && (
+              <div style={{ fontSize: 15, fontWeight: 600, color: "var(--mas-ink)", marginBottom: 20 }}>
+                ${item.price.toLocaleString()}
+              </div>
+            )}
             <a
               href={`mailto:info@mobileartservices.com?subject=Inquiry: ${item.title}&body=I am interested in "${item.title}" by ${item.artist}. Please provide details and pricing.`}
               style={{ display: "inline-block", background: "var(--mas-black)", color: "var(--mas-white)", padding: "13px 28px", fontSize: 13, fontFamily: "var(--mas-futura)", textDecoration: "none" }}
@@ -111,6 +177,7 @@ function AboutSection() {
 export default function MobileArtServices() {
   const [form, setForm] = useState({ name: "", phone: "", email: "", service: "", subject: "", message: "" });
   const [autoOpenId, setAutoOpenId] = useState(null);
+  const [artwork, onArtworkImageError] = useInventoryArtwork();
 
   const trackRef = useRef(null);
   const prevRef = useRef(null);
@@ -539,12 +606,13 @@ export default function MobileArtServices() {
           <div className="carousel">
             <div className="track" id="track" ref={trackRef} tabIndex={0} aria-label="Artwork carousel. Use the arrow buttons or scroll sideways.">
               <div className="tile label"><span>Artwork by<br />Patrice Pelissier</span></div>
-              {ARTWORK.map((item) => (
+              {artwork.map((item) => (
                 <ArtworkTile
                   key={item.id}
                   item={item}
                   autoOpen={item.id === autoOpenId}
                   tileRef={(el) => { tileRefs.current[item.id] = el; }}
+                  onImageError={onArtworkImageError}
                 />
               ))}
             </div>
