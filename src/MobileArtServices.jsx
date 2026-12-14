@@ -174,6 +174,54 @@ function AboutSection() {
   );
 }
 
+function InstallationTile({ item }) {
+  const [lightbox, setLightbox] = useState(false);
+  return (
+    <>
+      <div className="install-tile" onClick={() => setLightbox(true)} style={{ cursor: "pointer" }}>
+        <img src={`${BASE}${item.src}`} alt={item.alt} draggable="false" />
+      </div>
+      {lightbox && (
+        <div onClick={() => setLightbox(false)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.88)", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 40 }}>
+          <div onClick={(e) => e.stopPropagation()} style={{ background: "var(--mas-white)", padding: 32, maxWidth: 720, width: "100%" }}>
+            <img src={`${BASE}${item.src}`} alt={item.alt} style={{ width: "100%", height: "auto", display: "block", marginBottom: item.caption ? 16 : 20 }} />
+            {item.caption && <div style={{ fontSize: 13, color: "var(--mas-ink-body)", marginBottom: 20 }}>{item.caption}</div>}
+            <button onClick={() => setLightbox(false)} style={{ background: "transparent", border: "1px solid var(--mas-ink)", color: "var(--mas-ink)", padding: "13px 20px", fontSize: 13, fontFamily: "var(--mas-futura)", cursor: "pointer" }}>
+              Close
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+function InstallationsSection() {
+  const [installations, setInstallations] = useState([]);
+
+  useEffect(() => {
+    fetch(`${BASE}data/installations.json`)
+      .then((r) => r.json())
+      .then((data) => setInstallations(Array.isArray(data) ? data : []))
+      .catch(() => setInstallations([]));
+  }, []);
+
+  if (installations.length === 0) return null;
+
+  return (
+    <section className="installations" id="our-work">
+      <div className="installations-inner">
+        <h2>Our Work</h2>
+        <div className="installations-grid">
+          {installations.map((item) => (
+            <InstallationTile key={item.id} item={item} />
+          ))}
+        </div>
+      </div>
+    </section>
+  );
+}
+
 export default function MobileArtServices() {
   const [form, setForm] = useState({ name: "", phone: "", email: "", service: "", subject: "", message: "" });
   const [autoOpenId, setAutoOpenId] = useState(null);
@@ -367,6 +415,24 @@ export default function MobileArtServices() {
           background: #eee url("${BASE}images/site/services-band.jpg") center / cover no-repeat;
         }
 
+        .installations { background: var(--mas-cream); position: relative; }
+        .installations-inner {
+          max-width: 1550px; margin: 0 auto;
+          padding-block: 64px 80px;
+          padding-left: max(16px, min(80px, 5.2vw), env(safe-area-inset-left, 0px));
+          padding-right: max(16px, min(80px, 5.2vw), env(safe-area-inset-right, 0px));
+          text-align: center;
+        }
+        .installations-inner h2 {
+          font-family: var(--mas-futura); font-weight: 340;
+          font-size: clamp(1.9rem, 2.7vw, 2.5rem); line-height: 1.2; color: var(--mas-ink);
+          margin-bottom: 30px;
+        }
+        .installations-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; text-align: left; }
+        .install-tile { aspect-ratio: 3 / 4; overflow: hidden; background: #eee; }
+        .install-tile img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform .6s ease; }
+        .install-tile:hover img { transform: scale(1.04); }
+
         .about { background: var(--mas-white); position: relative; }
         .about-inner {
           max-width: 1550px; margin: 0 auto;
@@ -516,6 +582,7 @@ export default function MobileArtServices() {
           .contact-form-wrap { padding-left: 0; padding-bottom: 0; }
           .contact-form { max-width: none; }
           .services-photo { margin-top: 48px; aspect-ratio: 4 / 3; background-position: 60% top; }
+          .installations-grid { grid-template-columns: 1fr; }
           .about-box { grid-template-columns: 1fr; min-height: 0; }
           .about-photo { aspect-ratio: 4 / 3; min-height: 0; max-width: 100%; }
           .about-text { padding: 48px 28px; }
@@ -529,6 +596,7 @@ export default function MobileArtServices() {
           <ul className="nav-links">
             <li><button onClick={() => go("home")}>Home</button></li>
             <li><button onClick={() => go("auctions")}>Auctions</button></li>
+            <li><button onClick={() => go("our-work")}>Our Work</button></li>
             <li><button onClick={() => go("contact")}>Contact</button></li>
           </ul>
           <div className="nav-social">
@@ -569,6 +637,8 @@ export default function MobileArtServices() {
           <div className="services-photo" role="img" aria-label="Empty picture frames in gold, silver and wood hanging on a white wall" />
         </div>
       </section>
+
+      <InstallationsSection />
 
       <AboutSection />
 
